@@ -1,0 +1,104 @@
+name: Build AR9271 Magisk Module (GKI 5.10.240)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex git libssl-dev libncurses5-dev lz4 python3 unzip wget zip zstd linux-firmware
+
+      - name: Download Google AOSP Clang & GKI 5.10 Kernel Source
+        run: |
+          mkdir -p ~/work && cd ~/work
+          git clone --depth=1 https://googlesource.com -b android12-5.10-lts kernel
+          cd kernel
+          git fetch --depth=1 origin d39eb19e2e28 || true
+          git checkout d39eb19e2e28 || true
+          cd ~/work
+          mkdir -p clang && cd clang
+          wget -q https://googlesource.com
+          tar -xzf clang-r416183b.tar.gz && rm clang-r416183b.tar.gz
+
+      - name: Configure & Build AR9271 Modules
+        run: |
+          cd ~/work/kernel
+          export PATH="$HOME/work/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export LLVM=1
+          export LLVM_IAS=1
+
+          make O=out gki_defconfig
+          ./scripts/config --file out/.config \
+            --set-str LOCALVERSION "-android12-9-00038-gd39eb19e2e28-ab15938401" \
+            -d LOCALVERSION_AUTO \
+            -e MODULES \
+            -e MODVERSIONS \
+            -m CFG80211 \
+            -e CFG80211_WEXT \
+            -m MAC80211 \
+            -m ATH_COMMON \
+            -m ATH9K_HW \
+            -m ATH9K_COMMON \
+            -m ATH9K_HTC
+
+          make O=out olddefconfig
+          make -j$(nproc) O=out modules_prepare
+          make -j$(nproc) O=out M=net/wireless modules
+          make -j$(nproc) O=out M=net/mac80211 modules
+          make -j$(nproc) O=out M=drivers/net/wireless/ath modules
+
+      - name: Package as Magisk Module ZIP
+        run: |
+          mkdir -p ~/magisk_mod/META-INF/com/google/android
+          mkdir -p ~/magisk_mod/system/vendor/firmware
+          mkdir -p ~/magisk_mod/system/lib/modules
+
+          # Copy firmware
+          cp /lib/firmware/ath9k_htc/htc_9271-1.4.0.fw ~/magisk_mod/system/vendor/firmware/htc_9271.fw || cp /lib/firmware/htc_9271.fw ~/magisk_mod/system/vendor/firmware/htc_9271.fw
+
+          # Copy compiled .ko files
+          find ~/work/kernel/out -name "*.ko" -exec cp {} ~/magisk_mod/system/lib/modules/ \;
+
+          # Create module.prop
+          cat << 'EOF' > ~/magisk_mod/module.prop
+          id=ar9271_gki_510
+          name=AR9271 Wi-Fi Monitor Mode (GKI 5.10.240)
+          version=v1.0
+          versionCode=1
+          author=CustomBuild
+          description=Loads cfg80211, mac80211, and ath9k_htc modules for AR9271 on Moto G64
+          EOF
+
+          # Create service.sh to auto-load modules on boot
+          cat << 'EOF' > ~/magisk_mod/service.sh
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          sleep 15
+          insmod $MODDIR/system/lib/modules/cfg80211.ko
+          insmod $MODDIR/system/lib/modules/mac80211.ko
+          insmod $MODDIR/system/lib/modules/ath.ko
+          insmod $MODDIR/system/lib/modules/ath9k_hw.ko
+          insmod $MODDIR/system/lib/modules/ath9k_common.ko
+          insmod $MODDIR/system/lib/modules/ath9k_htc.ko
+          EOF
+          chmod 755 ~/magisk_mod/service.sh
+
+          # Create Magisk installer binary & script
+          wget -q -O ~/magisk_mod/META-INF/com/google/android/update-binary https://githubusercontent.com
+          echo "#MAGISK" > ~/magisk_mod/META-INF/com/google/android/updater-script
+
+          cd ~/magisk_mod
+          zip -r ~/AR9271-MotoG64-Magisk.zip .
+
+      - name: Upload Magisk Module
+        uses: actions/upload-artifact@v4
+        with:
+          name: AR9271-MotoG64-Magisk
+          path: ~/AR9271-MotoG64-Magisk.zip
+          
